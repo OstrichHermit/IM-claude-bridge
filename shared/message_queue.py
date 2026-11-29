@@ -1906,15 +1906,17 @@ class MessageQueue:
 
     # ========== 微信通知 outbox（notify_weixin） ==========
 
-    def add_notify(self, username: Optional[str], content: str, source_desc: Optional[str] = None) -> int:
-        """添加微信通知到 outbox"""
+    def add_notify(self, username: Optional[str], content: str, source_desc: Optional[str] = None,
+                   file_paths: Optional[List[str]] = None) -> int:
+        """添加微信通知到 outbox（file_paths 非空时以 JSON 数组写入 file_paths 列，供 notify_weixin_file 发附件；纯文字通知写 NULL）"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
+        file_paths_json = json.dumps(file_paths, ensure_ascii=False) if file_paths else None
         cursor.execute("""
-            INSERT INTO weixin_notify_outbox (username, content, status, created_at, source_desc)
-            VALUES (?, ?, 'pending', ?, ?)
-        """, (username, content, datetime.now().isoformat(), source_desc))
+            INSERT INTO weixin_notify_outbox (username, content, status, created_at, source_desc, file_paths)
+            VALUES (?, ?, 'pending', ?, ?, ?)
+        """, (username, content, datetime.now().isoformat(), source_desc, file_paths_json))
 
         notify_id = cursor.lastrowid
         conn.commit()
@@ -1922,12 +1924,12 @@ class MessageQueue:
         return notify_id
 
     def get_pending_notifies(self, limit: int = 5) -> List[dict]:
-        """获取待发送的微信通知（按 id 升序）"""
+        """获取待发送的微信通知（按 id 升序；file_paths 解析为 list，纯文字通知为 None）"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT id, username, content, status, source_desc
+            SELECT id, username, content, status, source_desc, file_paths
             FROM weixin_notify_outbox
             WHERE status = 'pending'
             ORDER BY id ASC
@@ -1936,10 +1938,21 @@ class MessageQueue:
         rows = cursor.fetchall()
         conn.close()
 
-        return [
-            {"id": row[0], "username": row[1], "content": row[2], "status": row[3], "source_desc": row[4]}
-            for row in rows
-        ]
+        result = []
+        for row in rows:
+            file_paths = None
+            if row[5]:
+                try:
+                    parsed = json.loads(row[5])
+                    file_paths = parsed if isinstance(parsed, list) else None
+                except (ValueError, TypeError) as e:
+                    log.log(f"⚠️ 微信通知 #{row[0]} file_paths 解析失败（当作无附件处理）: {e}")
+                    file_paths = None
+            result.append({
+                "id": row[0], "username": row[1], "content": row[2], "status": row[3],
+                "source_desc": row[4], "file_paths": file_paths,
+            })
+        return result
 
     # ========== Discord 频道名缓存（notify_weixin 来源前缀用） ==========
 

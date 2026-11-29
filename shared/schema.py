@@ -150,7 +150,8 @@ TABLES: Dict[str, str] = {
             error TEXT,
             created_at TEXT,
             sent_at TEXT,
-            source_desc TEXT
+            source_desc TEXT,
+            file_paths TEXT
         )
     """,
 
@@ -328,6 +329,14 @@ MIGRATIONS: List[Dict] = [
         "alterations": [
             "ALTER TABLE sessions ADD COLUMN context_usage INTEGER",  # 会话级：最后一次统计值（提示词注入 / context 命令查询用）
             "ALTER TABLE messages ADD COLUMN context_usage INTEGER",  # 消息级：该消息那次 Claude 调用结束时的统计值（响应发送完追加提示用）
+        ]
+    },
+
+    # Version 15: weixin_notify_outbox 表 - 添加 file_paths 字段（notify_weixin_file 附件，JSON 数组）
+    {
+        "version": 15,
+        "alterations": [
+            "ALTER TABLE weixin_notify_outbox ADD COLUMN file_paths TEXT",
         ]
     },
 ]

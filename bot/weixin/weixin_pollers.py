@@ -3,6 +3,7 @@
 处理工具执行结果检查和 typing indicator
 """
 import asyncio
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -192,7 +193,10 @@ class WeixinPollersMixin:
             return False
 
     async def check_notify_outbox_loop(self):
-        """轮询 weixin_notify_outbox，把 pending 通知发送到微信（全部终态化，不重试）"""
+        """轮询 weixin_notify_outbox，把 pending 通知发送到微信（全部终态化，不重试）
+
+        每条通知 = 可选文字（content 非空时先发一条，拼来源前缀 + 额度提示）+ 可选文件列表（file_paths，逐个发送，每个文件计一次额度）
+        """
         log.log("📣 [NotifyWeixin] 通知 outbox 轮询任务已启动")
         while self.running:
             try:
@@ -201,7 +205,8 @@ class WeixinPollersMixin:
                 for item in pending_notifies:
                     try:
                         username = item.get("username") or self.config.notify_weixin_username
-                        content = item.get("content", "")
+                        content = item.get("content", "") or ""
+                        file_paths = item.get("file_paths") or []
 
                         # 解析 target_account：优先按 username_to_wxid 匹配，找不到且只有单账号就用 accounts[0]
                         target_account = None
@@ -228,31 +233,70 @@ class WeixinPollersMixin:
                             self.message_queue.mark_notify_finished(item["id"], error="no context_token")
                             continue
 
-                        # 拼接来源前缀（来源描述非空时拼在正文最前面；前缀后空一行让引用块独立结束，避免吞掉正文）
-                        source_desc = item.get("source_desc")
-                        if source_desc:
-                            content = f"{source_desc}\n\n{content}"
+                        send_errors = []  # 收集文字 / 各文件的失败原因，用于终态化时写 error
+                        text_sent = False
+                        files_sent = 0
 
-                        # 累加额度并拼接额度提示（x = 本条发完后剩余条数；开关关闭时只计数不拼提示）
-                        try:
-                            used = self.message_queue.incr_weixin_quota(username, token)
-                            if self.config.quota_hint_enabled:
-                                remaining = WEIXIN_QUOTA_LIMIT - used
-                                content = f"{content}\n\n`剩余可发送消息数量：{remaining}`"
-                        except Exception as e:
-                            log.log(f"⚠️ [NotifyWeixin] 累加额度失败，不拼额度提示: {e}")
+                        # ---- 文字部分：仅 content 非空时发送（纯文件通知跳过） ----
+                        if content:
+                            text = content
+                            # 拼接来源前缀（来源描述非空时拼在正文最前面；前缀后空一行让引用块独立结束，避免吞掉正文）
+                            source_desc = item.get("source_desc")
+                            if source_desc:
+                                text = f"{source_desc}\n\n{text}"
 
-                        try:
-                            await client.send_message(
-                                to_user_id=username,
-                                text=content,
-                                context_token=token
+                            # 累加额度并拼接额度提示（x = 本条发完后剩余条数；开关关闭时只计数不拼提示）
+                            try:
+                                used = self.message_queue.incr_weixin_quota(username, token)
+                                if self.config.quota_hint_enabled:
+                                    remaining = WEIXIN_QUOTA_LIMIT - used
+                                    text = f"{text}\n\n`剩余可发送消息数量：{remaining}`"
+                            except Exception as e:
+                                log.log(f"⚠️ [NotifyWeixin] 累加额度失败，不拼额度提示: {e}")
+
+                            try:
+                                await client.send_message(
+                                    to_user_id=username,
+                                    text=text,
+                                    context_token=token
+                                )
+                                text_sent = True
+                                log.log(f"📣 [NotifyWeixin] 已发送通知 #{item['id']} -> {username}")
+                            except Exception as e:
+                                send_errors.append(f"文字发送失败: {e}")
+                                log.log(f"❌ [NotifyWeixin] 发送通知 #{item['id']} 失败: {e}")
+
+                        # ---- 文件部分：逐个发送，每个文件计一次额度；单个失败不阻断后续文件 ----
+                        for fp in file_paths:
+                            file_name = os.path.basename(fp)
+                            if not os.path.exists(fp):
+                                send_errors.append(f"文件不存在: {fp}")
+                                log.log(f"❌ [NotifyWeixin] 发送文件 #{item['id']} 失败，文件不存在: {fp}")
+                                continue
+                            try:
+                                # 文件同样占用一条发送额度（不拼提示，文件消息带不了文字）
+                                try:
+                                    self.message_queue.incr_weixin_quota(username, token)
+                                except Exception as e:
+                                    log.log(f"⚠️ [NotifyWeixin] 累加额度失败（文件）: {e}")
+                                await self._send_file_to_weixin(client, username, fp, token, target_account.user_id)
+                                files_sent += 1
+                                log.log(f"📣 [NotifyWeixin] 已发送文件 #{item['id']} -> {username}: {file_name}")
+                            except Exception as e:
+                                send_errors.append(f"文件 {file_name} 发送失败: {e}")
+                                log.log(f"❌ [NotifyWeixin] 发送文件 #{item['id']} 失败 {file_name}: {e}")
+
+                        # ---- 收尾终态化：全部成功 → sent；部分失败 → failed（error 留痕）；一个都没发成 → failed ----
+                        if not text_sent and files_sent == 0:
+                            self.message_queue.mark_notify_finished(
+                                item["id"], error="; ".join(send_errors) if send_errors else "empty notify"
                             )
+                        elif send_errors:
+                            self.message_queue.mark_notify_finished(
+                                item["id"], error="部分发送失败: " + "; ".join(send_errors)
+                            )
+                        else:
                             self.message_queue.mark_notify_finished(item["id"])
-                            log.log(f"📣 [NotifyWeixin] 已发送通知 #{item['id']} -> {username}")
-                        except Exception as e:
-                            self.message_queue.mark_notify_finished(item["id"], error=str(e))
-                            log.log(f"❌ [NotifyWeixin] 发送通知 #{item['id']} 失败: {e}")
                     except Exception as e:
                         self.message_queue.mark_notify_finished(item["id"], error=str(e))
                         log.log(f"❌ [NotifyWeixin] 处理通知 #{item.get('id')} 失败: {e}")

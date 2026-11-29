@@ -231,6 +231,77 @@ async def notify_weixin(content: str, username: Optional[str] = None) -> str:
 
 
 @mcp.tool
+async def notify_weixin_file(
+    file_paths: list,
+    content: Optional[str] = None,
+    username: Optional[str] = None
+) -> str:
+    """
+    发送文件到微信（支持多个文件，可附一条文字），默认发给爸爸（鸵鸟居士）
+
+    用于交付任务产物、发图片 / GIF 动图等；不需要对方在微信回复。
+    本工具只做受理（校验文件是否存在），真正的发送由 SessionWorker 通过微信完成。
+
+    Args:
+        file_paths: 要发送的文件路径列表（必需）
+        content: 随文件附带的文字内容（可选，支持多行；非空时会作为文字先发一条，再依次发文件）
+        username: 接收者的微信备注名（可选，默认发爸爸）。如"猪猪大王"（妈妈）、"鸵鸟居士"（爸爸），以 USER.md 中的 WeiXin 备注为准
+
+    Returns:
+        JSON 格式的受理结果，含 valid_files（已受理）和 invalid_files（不存在、已跳过）
+
+    Examples:
+        # 发一个 GIF 动图（发给爸爸）
+        notify_weixin_file(file_paths=["D:/AgentWorkspace/files/生成图/cat.gif"])
+
+        # 发多个文件并附一句说明
+        notify_weixin_file(file_paths=["report.pdf", "chart.png"], content="周报和图表")
+
+        # 发给妈妈
+        notify_weixin_file(file_paths=["photo.jpg"], username="猪猪大王")
+
+    Note:
+        - 本工具只做受理，已受理后由 SessionWorker 异步通过微信发送，无需等待发送结果
+        - content 可选；非空时会作为文字先发一条，再依次发文件
+        - 微信单次最多发送 9 个文件
+        - GIF / 图片走微信图片通道（GIF 以图片消息发送）
+        - 不存在的文件会被自动跳过，并列在返回结果的 invalid_files 里
+        - 当前对话本身就在微信里时，用 send_files 发送即可，不要调用本工具（避免重复）
+    """
+    if not file_paths:
+        return json.dumps({
+            "success": False,
+            "message": "file_paths 不能为空",
+            "valid_files": [],
+            "invalid_files": []
+        }, ensure_ascii=False, indent=2)
+
+    # 逐个校验文件存在性：存在的受理，不存在的跳过并告知 Claude
+    valid_files = [fp for fp in file_paths if fp and os.path.exists(fp)]
+    invalid_files = [fp for fp in file_paths if not fp or not os.path.exists(fp)]
+
+    if not valid_files:
+        return json.dumps({
+            "success": False,
+            "message": "所有文件都不存在",
+            "invalid_files": invalid_files
+        }, ensure_ascii=False, indent=2)
+
+    message = "已受理，将由 SessionWorker 通过微信发送"
+    if invalid_files:
+        message += f"，{len(invalid_files)} 个文件不存在已跳过"
+
+    return json.dumps({
+        "success": True,
+        "message": message,
+        "username": username,
+        "content": content or "",
+        "valid_files": valid_files,
+        "invalid_files": invalid_files
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool
 async def add_cron(
     cron_expr: str,
     content: str,
@@ -639,6 +710,7 @@ def run_server(
     log.log("      8. get_current_time             - 获取当前时间（支持多时区）")
     log.log("      9. notify_weixin                - 发送微信通知给爸爸")
     log.log("      10. restart_session             - 重启会话进程刷新 MCP 工具列表（上下文保留）")
+    log.log("      11. notify_weixin_file          - 发送文件到微信给爸爸")
     log.log("")
     log.log("  架构说明:")
     log.log("    - MCP Server 通过消息队列与 Discord/微信 Bot 通信")

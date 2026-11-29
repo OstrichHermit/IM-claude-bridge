@@ -741,9 +741,16 @@ class SessionWorker:
                                                 sequence_index += 1
 
                                         # 微信主动通知工具：写入 outbox，由微信 Bot 轮询发送（username=None 由 Bot 端用默认配置补齐）
-                                        if tool_name in ('notify_weixin', 'mcp__im-claude-bridge__notify_weixin'):
+                                        # notify_weixin 发文字；notify_weixin_file 发文件（content 可选，非空时由 Bot 端先发一条文字）
+                                        is_notify_text = tool_name in ('notify_weixin', 'mcp__im-claude-bridge__notify_weixin')
+                                        is_notify_file = tool_name in ('notify_weixin_file', 'mcp__im-claude-bridge__notify_weixin_file')
+                                        if is_notify_text or is_notify_file:
                                             notify_content = (tool_input.get('content') or '').strip()
-                                            if notify_content:
+                                            notify_files = []
+                                            if is_notify_file:
+                                                # 只受理真实存在的文件，不存在的路径直接丢弃（MCP 端已校验并告知 Claude）
+                                                notify_files = [fp for fp in (tool_input.get('file_paths') or []) if fp and os.path.exists(fp)]
+                                            if notify_content or notify_files:
                                                 # 拼接来源前缀（半角">"引用块格式，微信端可渲染；拼在正文最前面）
                                                 try:
                                                     if channel_type == 'weixin':
@@ -762,10 +769,14 @@ class SessionWorker:
                                                     source_desc = None
                                                 # username 为空时由 Bot 端用默认配置（notify_weixin_username）补齐
                                                 notify_username = (tool_input.get('username') or '').strip() or None
-                                                self.message_queue.add_notify(username=notify_username, content=notify_content, source_desc=source_desc)
+                                                self.message_queue.add_notify(
+                                                    username=notify_username, content=notify_content,
+                                                    source_desc=source_desc, file_paths=notify_files or None
+                                                )
                                                 self._log.log(
                                                     f"[NotifyWeixin] 已受理微信通知, message #{message_id}, "
                                                     f"session {session_key}"
+                                                    + (f", 附件 {len(notify_files)} 个" if notify_files else "")
                                                 )
 
                                         # ====== restart_session 拦截：安排延迟唤醒消息 + 触发当前会话中断 ======
