@@ -14,8 +14,8 @@ log = get_logger("QuotaMonitor", "bridge")
 
 QUOTA_API_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
-# TOKENS_LIMIT / CREDIT_LIMIT 的 unit 时间单位（按接口返回的 nextResetTime 反推）
-CREDIT_WINDOW_UNITS = {3: "小时", 6: "个月"}
+# TOKENS_LIMIT / CREDIT_LIMIT 的 unit 时间单位（按接口返回的 nextResetTime 反推：3=小时窗口，6=周窗口）
+CREDIT_WINDOW_UNITS = {3: "小时", 6: "周"}
 
 
 def fetch_quota_summary() -> Optional[List[str]]:
