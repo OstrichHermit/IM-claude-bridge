@@ -89,6 +89,10 @@ context_prompt_enabled: true
 # 模型上下文窗口 tokens：模型名带 [1m] 的填 1000000，换模型时记得同步
 context_window_tokens: 1000000
 
+# AI 工作过程中，每连续发送 N 条消息就插入一次「上下文用量查询」+「剩余额度查询」卡片（仅 Discord，样式同 /context 和 /quota）
+work_notice_enabled: true
+work_notice_interval: 30
+
 # 语音消息直接触发配置
 voice_message:
   # 是否启用语音消息直接触发（微信语音消息 + Discord 语音条）

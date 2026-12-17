@@ -19,7 +19,7 @@ A two-way communication system that bridges Discord/WeChat messages to your loca
 - Tool use notification (forward as Embed cards in Discord)
 - Image Stickers (auto-detect `<:filename.extension>` format and send images)
 - **WeChat proactive notification & quota hint** (`notify_weixin` lets the AI send WeChat messages anytime, with a blockquote source prefix added automatically; every outgoing WeChat message gets a real-time "remaining messages" hint at the end, resetting to 10 when the user replies)
-- **Context usage monitoring** (`/context` shows how much context the current session has used; a usage progress bar is appended after every reply, right before the GLM quota hint; the usage is also injected at the start of the next message so the AI knows when to conserve context. Works on Discord and WeChat)
+- **Context usage monitoring** (`/context` shows how much context the current session has used; a usage progress bar is appended after every reply, right before the GLM quota hint; the usage is also injected at the start of the next message so the AI knows when to conserve context. Works on Discord and WeChat; on Discord, query cards are also inserted mid-work every N messages sent while the AI is running, see `work_notice_enabled` / `work_notice_interval`)
 
 **📁 File Transfer**
 - Support all file types (images, documents, archives, etc.)
@@ -335,6 +335,8 @@ quota_monitor_enabled: true
 context_monitor_enabled: true           # Append a context usage progress bar after every reply (Discord: standalone code block; WeChat: appended to the last text segment, before the quota hint)
 context_prompt_enabled: true            # Prepend the current context usage to the prompt of every message sent to the AI (as of the end of the previous reply)
 context_window_tokens: 1000000          # Model context window in tokens (1000000 for model names containing [1m]; update when switching models)
+work_notice_enabled: true               # While the AI is working, insert a context usage + remaining quota query card every N Discord messages sent (same style as /context and /quota)
+work_notice_interval: 30                # The N above (number of messages)
 
 # WeChat Bot configuration (optional)
 weixin:

@@ -19,7 +19,7 @@ A two-way communication system that bridges Discord/WeChat messages to your loca
 - 工具调用通知（在 Discord 中以 Embed 卡片形式发送）
 - 图片表情包（自动检测 `<:文件名.扩展名>` 格式并发送图片）
 - **微信主动通知与额度提示**（`notify_weixin` 让 AI 随时发微信消息，自动带引用块来源前缀；每条发出的微信消息末尾实时拼接"剩余可发送消息数量：x"，回消息即重置 10 条额度）
-- **上下文用量监控**（`/context` 随时查当前会话占用了多少上下文；每条回复发完后自动追加用量进度条，排在智谱额度提示前面；同时把用量注入下一条消息的开头，让 AI 自己知道该什么时候省着用上下文。Discord 和微信都支持）
+- **上下文用量监控**（`/context` 随时查当前会话占用了多少上下文；每条回复发完后自动追加用量进度条，排在智谱额度提示前面；同时把用量注入下一条消息的开头，让 AI 自己知道该什么时候省着用上下文。Discord 和微信都支持；另外 Discord 端 AI 工作过程中每连续发送 N 条消息还会插入一次查询卡片，见 `work_notice_enabled` / `work_notice_interval`）
 
 **📁 文件传输**
 - 支持所有文件类型（图片、文档、压缩包等）
@@ -343,6 +343,8 @@ quota_monitor_enabled: true
 context_monitor_enabled: true           # 每条回复发完后追加上下文用量进度条（Discord 单发代码块，微信拼在最后一条文本末尾，排在智谱额度提示前面）
 context_prompt_enabled: true            # 每条消息发给 AI 前，在提示词开头附上当前上下文用量（上一轮回复结束时的统计）
 context_window_tokens: 1000000          # 模型上下文窗口 tokens（模型名带 [1m] 的填 1000000，换模型时记得同步）
+work_notice_enabled: true               # AI 工作过程中每连续发送 N 条 Discord 消息，插入一次上下文用量 + 剩余额度查询卡片（样式同 /context 和 /quota）
+work_notice_interval: 30                # 上面那个 N（条数）
 
 # 微信 Bot 配置（可选）
 weixin:

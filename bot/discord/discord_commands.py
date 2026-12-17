@@ -61,6 +61,51 @@ class DiscordCommandsMixin:
         await interaction.response.send_message(embed=embed, ephemeral=True)
         return False
 
+    def _build_quota_embed(self, entries) -> discord.Embed:
+        """构建额度查询 embed：entries 非空 → 绿色「🔋 剩余额度查询」；为空 → 红色「⚠️ 额度查询失败」"""
+        if entries:
+            # 窗口名（5小时 / 1周）作说明标题，进度条用行内代码
+            embed = discord.Embed(
+                title="🔋 剩余额度查询",
+                color=discord.Color.green()
+            )
+            parsed = [parse_quota_entry(entry) for entry in entries]
+            if len(parsed) == 1:
+                # 只有一条时放说明区（没有窗口名时与最初版本一致）
+                window, bar, text = parsed[0]
+                head = f"`{bar}` {text}"
+                if window:
+                    head = f"**{window}**\n{head}"
+                embed.description = head
+            else:
+                # 多条时每条一个字段，保证各条"标题到文本"的间距一致；
+                # 除最后一条外在文本下方补一个空行，把各条隔开
+                for i, (window, bar, text) in enumerate(parsed):
+                    value = f"`{bar}` {text}"
+                    if i < len(parsed) - 1:
+                        value += "\n" + chr(0x200B)
+                    embed.add_field(name=window or "额度", value=value, inline=False)
+        else:
+            embed = discord.Embed(
+                title="⚠️ 额度查询失败",
+                color=discord.Color.red()
+            )
+        return embed
+
+    def _build_context_embed(self, tokens) -> discord.Embed:
+        """构建上下文用量 embed：tokens 为真时展示进度条，否则提示暂无数据"""
+        embed = discord.Embed(
+            title="🧠 上下文用量查询",
+            color=discord.Color.green()
+        )
+        if tokens:
+            # 与 /quota 单条时的展示方式一致：进度条用行内代码
+            bar, text = build_context_bar(tokens, self.config.context_window_tokens)
+            embed.description = f"`{bar}` {text}"
+        else:
+            embed.description = "暂无数据：当前会话还没有产生过回复"
+        return embed
+
     async def add_commands(self):
         """注册斜杠命令"""
 
@@ -309,33 +354,7 @@ class DiscordCommandsMixin:
             # 额度接口最长 10 秒，先 defer 避免交互超时
             await interaction.response.defer()
             entries = await asyncio.to_thread(fetch_quota_summary)
-            if entries:
-                # 窗口名（5小时 / 1个月）作说明标题，进度条用行内代码
-                embed = discord.Embed(
-                    title="🔋 剩余额度查询",
-                    color=discord.Color.green()
-                )
-                parsed = [parse_quota_entry(entry) for entry in entries]
-                if len(parsed) == 1:
-                    # 只有一条时放说明区（没有窗口名时与最初版本一致）
-                    window, bar, text = parsed[0]
-                    head = f"`{bar}` {text}"
-                    if window:
-                        head = f"**{window}**\n{head}"
-                    embed.description = head
-                else:
-                    # 多条时每条一个字段，保证各条"标题到文本"的间距一致；
-                    # 除最后一条外在文本下方补一个空行，把各条隔开
-                    for i, (window, bar, text) in enumerate(parsed):
-                        value = f"`{bar}` {text}"
-                        if i < len(parsed) - 1:
-                            value += "\n" + chr(0x200B)
-                        embed.add_field(name=window or "额度", value=value, inline=False)
-            else:
-                embed = discord.Embed(
-                    title="⚠️ 额度查询失败",
-                    color=discord.Color.red()
-                )
+            embed = self._build_quota_embed(entries)
             await interaction.followup.send(embed=embed)
 
         @self.tree.command(name="context", description="查询当前会话的上下文用量")
@@ -357,18 +376,8 @@ class DiscordCommandsMixin:
                 temp_session_key=None
             )
 
-            embed = discord.Embed(
-                title="🧠 上下文用量查询",
-                color=discord.Color.green()
-            )
-
             tokens = self.message_queue.sessions.get_context_usage(session_key)
-            if tokens:
-                # 与 /quota 单条时的展示方式一致：进度条用行内代码
-                bar, text = build_context_bar(tokens, self.config.context_window_tokens)
-                embed.description = f"`{bar}` {text}"
-            else:
-                embed.description = "暂无数据：当前会话还没有产生过回复"
+            embed = self._build_context_embed(tokens)
 
             await interaction.response.send_message(embed=embed)
 

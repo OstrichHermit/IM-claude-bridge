@@ -623,8 +623,14 @@ class SessionWorker:
                             if (isinstance(event, dict) and event.get('type') == 'message_delta'
                                     and not data.get('parent_tool_use_id')):
                                 usage = event.get('usage')
-                                if usage_to_context_tokens(usage) > 0:
+                                tokens = usage_to_context_tokens(usage)
+                                if tokens > 0:
                                     last_usage = usage
+                                    # 实时落库：供 AI 工作中途的查询卡片读取当前值（finally 里那次仍保留作最终值，后到的覆盖先到的）
+                                    try:
+                                        self.message_queue.save_context_usage(session_key, message_id, tokens)
+                                    except Exception as e:
+                                        self._log.log(f"⚠️ [消息 #{message_id}] 实时保存上下文用量失败（已忽略）: {e}")
                             return
 
                         if not ai_started_notified and data.get('type') == 'system' and data.get('subtype') == 'init':

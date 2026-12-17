@@ -8,6 +8,9 @@ from typing import Dict, List, Any
 
 from shared.context_usage import DEFAULT_CONTEXT_WINDOW
 
+# AI 工作中途查询卡片的消息条数间隔默认值
+DEFAULT_WORK_NOTICE_INTERVAL = 30
+
 
 class Config:
     """配置管理类"""
@@ -388,6 +391,21 @@ class Config:
         except (TypeError, ValueError):
             return DEFAULT_CONTEXT_WINDOW
         return value if value > 0 else DEFAULT_CONTEXT_WINDOW
+
+    @property
+    def work_notice_enabled(self) -> bool:
+        """获取 AI 工作中途查询卡片开关（AI 工作过程中每连续发送 N 条消息插入一次上下文用量 + 智谱额度卡片，默认开启）"""
+        return bool(self._config.get('work_notice_enabled', True))
+
+    @property
+    def work_notice_interval(self) -> int:
+        """获取 AI 工作中途查询卡片的消息条数间隔（默认 30；配置了非正数或非法值时回退默认值）"""
+        raw = self._config.get('work_notice_interval', DEFAULT_WORK_NOTICE_INTERVAL)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_WORK_NOTICE_INTERVAL
+        return value if value > 0 else DEFAULT_WORK_NOTICE_INTERVAL
 
     @property
     def file_mapping_path(self) -> str:

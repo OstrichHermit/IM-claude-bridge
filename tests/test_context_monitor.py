@@ -21,7 +21,8 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from bridge import session_worker
-from shared.config import Config
+from bot.discord.discord_commands import DiscordCommandsMixin
+from shared.config import DEFAULT_WORK_NOTICE_INTERVAL, Config
 from shared.context_usage import (
     DEFAULT_CONTEXT_WINDOW,
     build_context_bar,
@@ -215,6 +216,37 @@ def test_config_window_accepts_numeric_string(tmp_path):
 def test_config_window_falls_back_on_invalid_value(tmp_path, bad):
     config = _config_with(tmp_path, {"context_window_tokens": bad})
     assert config.context_window_tokens == DEFAULT_CONTEXT_WINDOW
+
+
+def test_config_work_notice_defaults(tmp_path):
+    """不写 key：工作中途卡片默认开、间隔 30"""
+    config = _config_with(tmp_path, {})
+    assert config.work_notice_enabled is True
+    assert config.work_notice_interval == 30
+    assert DEFAULT_WORK_NOTICE_INTERVAL == 30
+
+
+def test_config_work_notice_reads_yaml_keys(tmp_path):
+    config = _config_with(tmp_path, {
+        "work_notice_enabled": False,
+        "work_notice_interval": 15,
+    })
+    assert config.work_notice_enabled is False
+    assert config.work_notice_interval == 15
+
+
+@pytest.mark.parametrize("bad", [0, -5, "abc", "", None, [1]])
+def test_config_work_notice_interval_falls_back_on_invalid_value(tmp_path, bad):
+    """非正数 / 非法值都回退 30"""
+    config = _config_with(tmp_path, {"work_notice_interval": bad})
+    assert config.work_notice_interval == DEFAULT_WORK_NOTICE_INTERVAL
+
+
+@pytest.mark.parametrize("raw, expected", [("40", 40), (45.0, 45)])
+def test_config_work_notice_interval_accepts_numeric_values(tmp_path, raw, expected):
+    """数字字符串 / 浮点数都能读"""
+    config = _config_with(tmp_path, {"work_notice_interval": raw})
+    assert config.work_notice_interval == expected
 
 
 # ========== 数据库读写 ==========
@@ -558,6 +590,47 @@ def test_call_cli_stores_last_usage_not_sum(tmp_path, queue, monkeypatch):
     assert prompts == [f"{USERNAME}（{USER_ID}）在 Discord 私聊中说：{PROMPT}"]
 
 
+def test_call_cli_saves_usage_live_on_each_delta(tmp_path, queue, monkeypatch):
+    """每次 message_delta 都实时落库（供工作中途的查询卡片读当前值），finally 里再落最终值
+
+    3 次 delta（170 → 170 → 6000）+ finally 1 次 = 4 次 save_context_usage，最终库值 6000。
+    """
+    session_key = _make_session(queue, str(tmp_path))
+    message_id = _add_message(queue)
+    worker = _make_worker(queue, tmp_path)
+
+    real_save = queue.save_context_usage
+    calls = []
+
+    def recording_save(sk, mid, tokens):
+        calls.append((sk, mid, tokens))
+        real_save(sk, mid, tokens)
+
+    monkeypatch.setattr(queue, "save_context_usage", recording_save)
+
+    events = [
+        _init_event(),
+        _assistant_event("msg_1", [{"type": "text", "text": "先看看文件"}], USAGE_ZERO),
+        _delta_event(USAGE_SMALL),  # 实时落库 170
+        _assistant_event("msg_2", [{"type": "text", "text": "还在看"}], USAGE_ZERO),
+        _delta_event(USAGE_SMALL),  # 实时落库 170（覆盖）
+        _assistant_event("msg_3", [{"type": "text", "text": "看完了"}], USAGE_ZERO),
+        _delta_event(USAGE_LARGE),  # 实时落库 6000
+    ]
+
+    error, response, _ = _run_call_cli(
+        monkeypatch, tmp_path, worker, events, session_key=session_key, message_id=message_id
+    )
+
+    assert error is None
+    assert response == "先看看文件\n还在看\n看完了"
+    assert len(calls) == 4  # 3 次实时 + 1 次 finally
+    assert [tokens for _, _, tokens in calls] == [170, 170, 6000, 6000]
+    assert calls[-1] == (session_key, message_id, 6000)
+    assert queue.sessions.get_context_usage(session_key) == 6000
+    assert queue.get_message_context_usage(message_id) == 6000
+
+
 def test_call_cli_ignores_subagent_usage(tmp_path, queue, monkeypatch):
     """子代理（Agent 工具）的事件带 parent_tool_use_id，排在最后也不记：落库的是主线程最后一次调用的 usage"""
     session_key = _make_session(queue, str(tmp_path))
@@ -733,9 +806,12 @@ class _FakeChannel:
 
     def __init__(self):
         self.sent = []
+        self.embeds = []
 
     async def send(self, content=None, **kwargs):
         self.sent.append(content)
+        if kwargs.get("embed"):
+            self.embeds.append(kwargs["embed"])
 
 
 class _QueueStub:
@@ -753,9 +829,10 @@ class _QueueStub:
 
 
 def _discord_sender(monkeypatch, *, usage=None, aborted=False, context_enabled=True, quota_enabled=True,
-                    quota_entries=(QUOTA_ENTRY,)):
-    """_send_quota_notice 的最小运行环境：假 config / 假队列，额度查询换成假函数（不发网络请求）
+                    quota_entries=(QUOTA_ENTRY,), work_notice_enabled=True, work_notice_interval=30):
+    """_send_quota_notice / _send_work_notice 的最小运行环境：假 config / 假队列，额度查询换成假函数（不发网络请求）
 
+    sender 同时混入 DiscordCommandsMixin，走真实的 _build_context_embed / _build_quota_embed embed 构建。
     返回 (sender, 额度接口调用记录, 模块日志记录器)
     """
     from bot.discord import discord_sequence_sender as module
@@ -771,11 +848,16 @@ def _discord_sender(monkeypatch, *, usage=None, aborted=False, context_enabled=T
 
     monkeypatch.setattr(module, "fetch_quota_summary", fake_fetch)
 
-    sender = module.DiscordSequenceSenderMixin()
+    class _Sender(module.DiscordSequenceSenderMixin, DiscordCommandsMixin):
+        pass
+
+    sender = _Sender()
     sender.config = types.SimpleNamespace(
         context_monitor_enabled=context_enabled,
         quota_monitor_enabled=quota_enabled,
         context_window_tokens=DEFAULT_CONTEXT_WINDOW,
+        work_notice_enabled=work_notice_enabled,
+        work_notice_interval=work_notice_interval,
     )
     sender.message_queue = _QueueStub(usage=usage, aborted=aborted)
     return sender, fetch_calls, recorder
@@ -869,6 +951,241 @@ def test_discord_notice_never_raises(monkeypatch):
 
     assert channel.sent == []
     assert any("额度提示发送失败" in line and "db boom" in line for line in recorder.lines)
+
+
+# ========== 工作中途查询卡片：_send_work_notice 先上下文用量后智谱额度（embed 样式同 /context 和 /quota） ==========
+
+CONTEXT_EMBED_TITLE = "🧠 上下文用量查询"
+QUOTA_EMBED_TITLE = "🔋 剩余额度查询"
+
+
+def test_discord_work_notice_sends_context_then_quota(monkeypatch):
+    """usage 有值、额度有值：先发上下文用量 embed，再发智谱额度 embed"""
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729)
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert [e.title for e in channel.embeds] == [CONTEXT_EMBED_TITLE, QUOTA_EMBED_TITLE]
+    assert channel.embeds[0].description == "`▓░░░░░░░░░` 上下文 已用 12% / 1M Tokens"
+    assert channel.embeds[0].color == discord.Color.green()
+    assert channel.embeds[1].description == "**5小时**\n`▓░░░░░░░░░` 已用 12% / 08:00 重置"
+    assert fetch_calls == [1]
+
+
+def test_discord_work_notice_skips_context_without_usage(monkeypatch):
+    """库里还没有这条消息的实时用量：只发智谱额度那一张"""
+    sender, _, _ = _discord_sender(monkeypatch, usage=None)
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert [e.title for e in channel.embeds] == [QUOTA_EMBED_TITLE]
+
+
+def test_discord_work_notice_skips_quota_when_fetch_fails(monkeypatch):
+    """工作中途查不到额度：不发红色失败卡片，只发上下文用量"""
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729, quota_entries=())
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert [e.title for e in channel.embeds] == [CONTEXT_EMBED_TITLE]
+    assert fetch_calls == [1]
+
+
+def test_discord_work_notice_respects_switches(monkeypatch):
+    # 两个开关都关：什么都不发，也不去查额度接口
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729, context_enabled=False, quota_enabled=False)
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert channel.embeds == []
+    assert fetch_calls == []
+
+    # 只开 context：只发上下文用量
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729, quota_enabled=False)
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert [e.title for e in channel.embeds] == [CONTEXT_EMBED_TITLE]
+    assert fetch_calls == []
+
+
+def test_discord_work_notice_skips_aborted_message(monkeypatch):
+    """被打断的消息：两种卡片都不发"""
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729, aborted=True)
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert channel.embeds == []
+    assert fetch_calls == []
+
+
+def test_discord_work_notice_skips_without_channel(monkeypatch):
+    """没有 channel 引用：什么都不发"""
+    sender, fetch_calls, _ = _discord_sender(monkeypatch, usage=118729)
+
+    asyncio.run(sender._send_work_notice(None, message_id=1))
+
+    assert fetch_calls == []
+
+
+def test_discord_work_notice_never_raises(monkeypatch):
+    """读实时用量出错：被外层 try/except 兜住，只打日志"""
+    sender, _, recorder = _discord_sender(monkeypatch, usage=118729)
+
+    def boom(message_id):
+        raise RuntimeError("db boom")
+
+    sender.message_queue.get_message_context_usage = boom
+    channel = _FakeChannel()
+
+    asyncio.run(sender._send_work_notice(channel, message_id=1))
+
+    assert channel.embeds == []
+    assert any("工作中途查询卡片发送失败" in line and "db boom" in line for line in recorder.lines)
+
+
+# ========== 计数触发：跑真实的 check_message_sequences 循环 ==========
+
+class _SequenceQueueStub:
+    """check_message_sequences 的假队列：一条消息 + total 条 text 序列，逐条吐出，发完即完成"""
+
+    def __init__(self, total, usage=118729):
+        self.total = total
+        self.usage = usage
+        self.sequences = [
+            {"id": i + 1, "sequence_index": i, "item_type": "text", "item_data": {"text": f"段落 {i + 1}"}}
+            for i in range(total)
+        ]
+        self.sent_ids = []
+        self.message = {
+            "id": 1, "discord_channel_id": 555, "discord_user_id": USER_ID,
+            "is_dm": False, "username": USERNAME,
+        }
+
+    def get_messages_with_pending_sequences(self, channel_type, limit=1):
+        return [self.message] if len(self.sent_ids) < self.total else []
+
+    def get_pending_message_sequences(self, message_id, limit=1):
+        pending = [s for s in self.sequences if s["id"] not in self.sent_ids]
+        return pending[:limit]
+
+    def get_message_sequences_stats(self, message_id):
+        sent = len(self.sent_ids)
+        return {"total": self.total, "pending": self.total - sent, "sent": sent}
+
+    def is_ai_response_complete(self, message_id):
+        return len(self.sent_ids) >= self.total
+
+    def mark_sequence_sent(self, seq_id):
+        self.sent_ids.append(seq_id)
+
+    def is_message_aborted(self, message_id):
+        return False
+
+    def get_message_context_usage(self, message_id):
+        return self.usage
+
+    def save_tool_use_message_ref(self, *args, **kwargs):
+        pass
+
+    def cleanup_message_sequences(self, message_id):
+        pass
+
+    def update_status(self, message_id, status, **kwargs):
+        pass
+
+
+def _loop_sender(monkeypatch, total, *, work_notice_enabled=True, work_notice_interval=30):
+    """真实 check_message_sequences 的最小运行环境：纯 mixin 实例 + 打桩的 Client 方法，_send_work_notice 换成记录器"""
+    from bot.discord import discord_sequence_sender as module
+
+    monkeypatch.setattr(module, "log", _Recorder())
+
+    queue = _SequenceQueueStub(total)
+    sender = module.DiscordSequenceSenderMixin()
+    sender.message_queue = queue
+    sender.pending_messages = {}
+    sender.config = types.SimpleNamespace(
+        queue_send_interval=0,
+        work_notice_enabled=work_notice_enabled,
+        work_notice_interval=work_notice_interval,
+    )
+    sender._closed = False
+    channel = _FakeChannel()
+
+    async def wait_until_ready():
+        pass
+
+    def is_closed():
+        return sender._closed
+
+    def get_channel(channel_id):
+        return channel
+
+    async def _maintain_typing_indicator(ch):
+        pass
+
+    async def _send_long_message(ch, text):
+        pass
+
+    async def _send_quota_notice(ch, message_id=None):
+        pass
+
+    def stop_typing_indicator(message_id):
+        sender._closed = True  # 完成流程走完后让循环退出
+
+    work_notices = []
+
+    async def record_work_notice(ch, message_id=None):
+        # 触发瞬间的已发序列快照（message_id 是数据库消息 id，恒为 1，区分不了第几次触发）
+        work_notices.append((ch, message_id, list(queue.sent_ids)))
+
+    sender.wait_until_ready = wait_until_ready
+    sender.is_closed = is_closed
+    sender.get_channel = get_channel
+    sender._maintain_typing_indicator = _maintain_typing_indicator
+    sender._send_long_message = _send_long_message
+    sender._send_quota_notice = _send_quota_notice
+    sender.stop_typing_indicator = stop_typing_indicator
+    sender._send_work_notice = record_work_notice
+    return sender, queue, channel, work_notices
+
+
+def test_check_message_sequences_triggers_work_notice_every_interval(monkeypatch):
+    """发 65 条 text、interval=30：恰好在第 30、60 条实际发出后各插一次卡片，末尾 AI 已完成时不重复发"""
+    sender, queue, channel, work_notices = _loop_sender(monkeypatch, total=65, work_notice_interval=30)
+
+    asyncio.run(sender.check_message_sequences())
+
+    assert queue.sent_ids == list(range(1, 66))
+    assert [snapshot for _, _, snapshot in work_notices] == [list(range(1, 31)), list(range(1, 61))]
+    assert all(ch is channel for ch, _, _ in work_notices)
+
+
+def test_check_message_sequences_work_notice_disabled(monkeypatch):
+    """开关关：全量发送但一次卡片都不插"""
+    sender, queue, _, work_notices = _loop_sender(monkeypatch, total=65, work_notice_enabled=False)
+
+    asyncio.run(sender.check_message_sequences())
+
+    assert work_notices == []
+    assert queue.sent_ids == list(range(1, 66))
+
+
+def test_check_message_sequences_no_notice_below_interval(monkeypatch):
+    """只发 29 条、interval=30：不到间隔，全程不插卡片"""
+    sender, queue, _, work_notices = _loop_sender(monkeypatch, total=29, work_notice_interval=30)
+
+    asyncio.run(sender.check_message_sequences())
+
+    assert work_notices == []
+    assert queue.sent_ids == list(range(1, 30))
 
 
 # ========== 微信尾巴：最后一条 text 的顺序是 正文 → 上下文用量 → 智谱额度 ==========

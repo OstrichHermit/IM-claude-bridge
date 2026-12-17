@@ -47,6 +47,28 @@ class DiscordSequenceSenderMixin:
         except Exception as e:
             log.log(f"⚠️ 额度提示发送失败（已忽略）: {e}")
 
+    async def _send_work_notice(self, channel, message_id=None):
+        """AI 工作过程中每隔 N 条已发消息插入一次查询卡片：先上下文用量、后智谱额度（样式同 /context 和 /quota；失败静默）"""
+        try:
+            context_enabled = self.config.context_monitor_enabled
+            quota_enabled = self.config.quota_monitor_enabled
+            if not channel or not (context_enabled or quota_enabled):
+                return
+            if message_id is not None and self.message_queue.is_message_aborted(message_id):
+                return
+            # 1. 上下文用量：读本地库（message_delta 实时落库的值），有统计值才发
+            if context_enabled and message_id is not None:
+                tokens = self.message_queue.get_message_context_usage(message_id)
+                if tokens:
+                    await channel.send(embed=self._build_context_embed(tokens))
+            # 2. 智谱额度：查不到就不发（工作中途不发红色失败卡片）
+            if quota_enabled:
+                entries = await asyncio.to_thread(fetch_quota_summary)
+                if entries:
+                    await channel.send(embed=self._build_quota_embed(entries))
+        except Exception as e:
+            log.log(f"⚠️ 工作中途查询卡片发送失败（已忽略）: {e}")
+
     async def check_message_sequences(self):
         """检查并发送消息序列（统一的发送任务）"""
         await self.wait_until_ready()
@@ -146,7 +168,7 @@ class DiscordSequenceSenderMixin:
 
                     # 初始化消息状态
                     if message_id not in message_states:
-                        message_states[message_id] = {"pending": []}
+                        message_states[message_id] = {"pending": [], "sent": 0}
 
                     # 获取待发送的序列项（每次只取一条，确保严格按顺序发送）
                     pending_sequences = self.message_queue.get_pending_message_sequences(message_id, limit=1)
@@ -227,11 +249,13 @@ class DiscordSequenceSenderMixin:
                     tool_use_index = seq.get("tool_use_index")  # 获取工具调用索引
 
                     try:
+                        message_sent = False
                         if item_type == "text":
                             # 发送文本消息
                             text = item_data.get("text", "")
                             if text and text.strip():
                                 await self._send_long_message(channel, text.strip())
+                                message_sent = True
 
                         elif item_type == "sticker":
                             # 表情包：从 item_data 获取文件路径，发送为图片
@@ -240,6 +264,7 @@ class DiscordSequenceSenderMixin:
                                 try:
                                     file = discord.File(sticker_path)
                                     await channel.send(file=file)
+                                    message_sent = True
                                     log.log(f"✅ [消息 #{message_id}] 已发送表情包: {os.path.basename(sticker_path)}")
                                 except Exception as e:
                                     log.log(f"❌ [消息 #{message_id}] 表情包发送失败: {sticker_path} - {e}")
@@ -472,6 +497,7 @@ class DiscordSequenceSenderMixin:
 
                                 # 直接发送Embed（不使用队列）
                                 sent_message = await channel.send(embed=embed)
+                                message_sent = True
 
                                 # 保存消息引用（用于后续更新）
                                 if sent_message:
@@ -498,6 +524,7 @@ class DiscordSequenceSenderMixin:
                             if valid_files:
                                 try:
                                     await channel.send(files=valid_files)
+                                    message_sent = True
                                     log.log(f"✅ [消息 #{message_id}] 已发送 {len(valid_files)} 个文件")
                                 except Exception as e:
                                     log.log(f"❌ [消息 #{message_id}] 文件发送失败: {e}")
@@ -506,6 +533,16 @@ class DiscordSequenceSenderMixin:
 
                         # 标记为已发送
                         self.message_queue.mark_sequence_sent(seq_id)
+
+                        # AI 工作中途查询卡片：每实际发出 interval 条消息插一次（AI 已跑完则由末尾的 _send_quota_notice 负责，不重复发）
+                        if message_sent:
+                            state = message_states[message_id]
+                            state["sent"] = state.get("sent", 0) + 1
+                            interval = self.config.work_notice_interval
+                            if (self.config.work_notice_enabled and interval > 0
+                                    and state["sent"] % interval == 0
+                                    and not self.message_queue.is_ai_response_complete(message_id)):
+                                await self._send_work_notice(channel, message_id)
 
                         # 控制发送速率，避免触发Discord速率限制
                         await asyncio.sleep(self.config.queue_send_interval)
