@@ -5,6 +5,7 @@ Discord Bot - 消息序列发送模块
 import discord
 import asyncio
 import os
+import time
 import traceback
 import sys
 from pathlib import Path
@@ -69,6 +70,33 @@ class DiscordSequenceSenderMixin:
         except Exception as e:
             log.log(f"⚠️ 工作中途查询卡片发送失败（已忽略）: {e}")
 
+    def _quota_notice_wait_for_ask(self, message_id):
+        """AskUserQuestion 挂起且提问卡片尚未发出时返回 True：结尾提示让位等待，
+        保证顺序为提问卡片在前、上下文/额度提示在后（提问卡片由 check_pending_asks_loop 独立轮询发出）。
+
+        超过 8 秒仍未发出则放行（兜底：提问卡片发送失败时提示不至于永久卡住）
+        """
+        try:
+            for item in self.message_queue.list_pending_asks():
+                payload = item.get("pending_ask") or {}
+                if payload.get("message_id") != message_id:
+                    continue
+                if self.message_queue.get_ask_view_message_id(item.get("session_key")) is not None:
+                    return False
+                entry = self.pending_messages.get(message_id)
+                if entry is not None:
+                    now = time.monotonic()
+                    deadline = entry.get("ask_notice_deadline")
+                    if deadline is None:
+                        entry["ask_notice_deadline"] = now + 8.0
+                        log.log(f"⏳ [消息 #{message_id}] AskUserQuestion 卡片未发出，上下文/额度提示让位等待")
+                    elif now >= deadline:
+                        return False
+                return True
+        except Exception as e:
+            log.log(f"⚠️ AskUserQuestion 提示顺序检查失败（忽略）: {e}")
+        return False
+
     async def check_message_sequences(self):
         """检查并发送消息序列（统一的发送任务）"""
         await self.wait_until_ready()
@@ -90,6 +118,9 @@ class DiscordSequenceSenderMixin:
 
                         # 检查 AI 响应是否已完成，且所有序列都已发送
                         if stats["total"] > 0 and stats["total"] == stats["sent"] and self.message_queue.is_ai_response_complete(message_id):
+                            # AskUserQuestion 挂起时等提问卡片发出后再发提示（保证卡片顺序）
+                            if self._quota_notice_wait_for_ask(message_id):
+                                continue
                             # 先取 channel 引用（必须在清理缓存前），发送智谱额度提示
                             channel = (self.pending_messages.get(message_id) or {}).get("channel")
                             await self._send_quota_notice(channel, message_id)
@@ -180,6 +211,10 @@ class DiscordSequenceSenderMixin:
 
                         # 检查 AI 响应是否已完成，且所有序列都已发送
                         if stats["total"] > 0 and stats["pending"] == 0 and self.message_queue.is_ai_response_complete(message_id):
+                            # AskUserQuestion 挂起时等提问卡片发出后再发提示（保证卡片顺序）
+                            if self._quota_notice_wait_for_ask(message_id):
+                                await asyncio.sleep(0.1)
+                                continue
                             log.log(f"✅ [消息 #{message_id}] 所有序列已发送，停止 typing indicator")
                             # 先取 channel 引用（必须在清理缓存前），发送智谱额度提示
                             channel = (self.pending_messages.get(message_id) or {}).get("channel")

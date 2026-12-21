@@ -9,6 +9,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -1187,13 +1188,14 @@ class _SequenceQueueStub:
         pass
 
 
-def _loop_sender(monkeypatch, total, *, work_notice_enabled=True, work_notice_interval=30):
+def _loop_sender(monkeypatch, total, *, work_notice_enabled=True, work_notice_interval=30, queue=None):
     """真实 check_message_sequences 的最小运行环境：纯 mixin 实例 + 打桩的 Client 方法，_send_work_notice 换成记录器"""
     from bot.discord import discord_sequence_sender as module
 
     monkeypatch.setattr(module, "log", _Recorder())
 
-    queue = _SequenceQueueStub(total)
+    if queue is None:
+        queue = _SequenceQueueStub(total)
     sender = module.DiscordSequenceSenderMixin()
     sender.message_queue = queue
     sender.pending_messages = {}
@@ -1272,6 +1274,144 @@ def test_check_message_sequences_no_notice_below_interval(monkeypatch):
 
     assert work_notices == []
     assert queue.sent_ids == list(range(1, 30))
+
+
+# ========== AskUserQuestion 让位：提问卡片未发出时，结尾上下文/额度提示等卡片发出后再发 ==========
+
+class _AskAwareQueueStub(_SequenceQueueStub):
+    """在序列队列基础上补充 AskUserQuestion 挂起相关方法
+
+    ask_message_id=None 表示没有挂起的提问；flip_after=N 表示 list_pending_asks 被第 N 次
+    调用后视为提问卡片已发出（模拟 check_pending_asks_loop 的独立轮询在等待期间发出卡片）
+    """
+
+    def __init__(self, total, *, ask_message_id=1, flip_after=None):
+        super().__init__(total)
+        self.ask_message_id = ask_message_id
+        self.ask_calls = 0
+        self.flip_after = flip_after
+        self.ask_view_message_id = None
+
+    def list_pending_asks(self):
+        self.ask_calls += 1
+        if self.ask_message_id is None:
+            return []
+        if self.flip_after is not None and self.ask_calls >= self.flip_after:
+            self.ask_view_message_id = 999  # 提问卡片此刻发出
+        return [{"session_key": "discord:555:1", "pending_ask": {"message_id": self.ask_message_id, "questions": []}}]
+
+    def get_ask_view_message_id(self, session_key):
+        return self.ask_view_message_id
+
+
+def _ask_guard_sender(monkeypatch, *, pending_ask=None, view_id=None):
+    """_quota_notice_wait_for_ask 的最小环境：pending_ask 为 1 号消息的挂起提问（None=无挂起）"""
+    from bot.discord import discord_sequence_sender as module
+
+    recorder = _Recorder()
+    monkeypatch.setattr(module, "log", recorder)
+
+    sender = module.DiscordSequenceSenderMixin()
+    sender.message_queue = types.SimpleNamespace(
+        list_pending_asks=lambda: [{"session_key": "discord:555:1", "pending_ask": pending_ask}] if pending_ask else [],
+        get_ask_view_message_id=lambda session_key: view_id,
+    )
+    sender.pending_messages = {1: {"channel": None}}
+    return sender, recorder
+
+
+def test_ask_guard_waits_when_card_not_sent(monkeypatch):
+    """挂起提问存在且卡片未发出：返回 True 让位，并记录 8 秒兜底截止时刻"""
+    sender, recorder = _ask_guard_sender(monkeypatch, pending_ask={"message_id": 1, "questions": []}, view_id=None)
+
+    assert sender._quota_notice_wait_for_ask(1) is True
+    assert sender.pending_messages[1]["ask_notice_deadline"] > 0
+    assert any("让位等待" in line for line in recorder.lines)
+
+
+def test_ask_guard_passes_once_card_sent(monkeypatch):
+    """提问卡片已发出（ask_view_message_id 落库）：返回 False，提示照发"""
+    sender, _ = _ask_guard_sender(monkeypatch, pending_ask={"message_id": 1, "questions": []}, view_id=999)
+
+    assert sender._quota_notice_wait_for_ask(1) is False
+
+
+def test_ask_guard_ignores_other_messages_ask(monkeypatch):
+    """挂起提问属于别的消息：不阻塞当前消息的提示"""
+    sender, _ = _ask_guard_sender(monkeypatch, pending_ask={"message_id": 2, "questions": []}, view_id=None)
+
+    assert sender._quota_notice_wait_for_ask(1) is False
+
+
+def test_ask_guard_passes_without_pending_ask(monkeypatch):
+    """没有挂起的提问：提示照发"""
+    sender, _ = _ask_guard_sender(monkeypatch, pending_ask=None)
+
+    assert sender._quota_notice_wait_for_ask(1) is False
+
+
+def test_ask_guard_passes_after_deadline(monkeypatch):
+    """超过 8 秒卡片仍未发出：放行，提示不至于永久卡住"""
+    sender, _ = _ask_guard_sender(monkeypatch, pending_ask={"message_id": 1, "questions": []}, view_id=None)
+    sender.pending_messages[1]["ask_notice_deadline"] = time.monotonic() - 0.1
+
+    assert sender._quota_notice_wait_for_ask(1) is False
+
+
+def test_ask_guard_never_raises(monkeypatch):
+    """队列查询出错：吞掉异常返回 False，提示照发"""
+    from bot.discord import discord_sequence_sender as module
+
+    recorder = _Recorder()
+    monkeypatch.setattr(module, "log", recorder)
+
+    sender = module.DiscordSequenceSenderMixin()
+
+    def boom():
+        raise RuntimeError("db boom")
+
+    sender.message_queue = types.SimpleNamespace(list_pending_asks=boom, get_ask_view_message_id=lambda k: None)
+    sender.pending_messages = {}
+
+    assert sender._quota_notice_wait_for_ask(1) is False
+    assert any("顺序检查失败" in line and "db boom" in line for line in recorder.lines)
+
+
+def test_check_message_sequences_defers_quota_notice_until_ask_card_sent(monkeypatch):
+    """AskUserQuestion 挂起且提问卡片未发出：结尾提示让位等待，卡片发出后才发（且只发一次）"""
+    queue = _AskAwareQueueStub(total=2, flip_after=3)
+    sender, _, channel, _ = _loop_sender(monkeypatch, total=2, work_notice_enabled=False, queue=queue)
+
+    quota_calls = []
+
+    async def record_quota_notice(ch, message_id=None):
+        quota_calls.append(message_id)
+
+    sender._send_quota_notice = record_quota_notice
+
+    asyncio.run(sender.check_message_sequences())
+
+    assert queue.sent_ids == [1, 2]
+    assert queue.ask_view_message_id == 999  # 提问卡片在等待期间被"发出"
+    assert quota_calls == [1]  # 结尾提示只发一次，且发生在卡片发出之后
+
+
+def test_check_message_sequences_quota_notice_not_blocked_without_ask(monkeypatch):
+    """没有 AskUserQuestion 挂起：结尾提示不被阻塞，照常发出"""
+    queue = _AskAwareQueueStub(total=2, ask_message_id=None)
+    sender, _, channel, _ = _loop_sender(monkeypatch, total=2, work_notice_enabled=False, queue=queue)
+
+    quota_calls = []
+
+    async def record_quota_notice(ch, message_id=None):
+        quota_calls.append(message_id)
+
+    sender._send_quota_notice = record_quota_notice
+
+    asyncio.run(sender.check_message_sequences())
+
+    assert queue.sent_ids == [1, 2]
+    assert quota_calls == [1]
 
 
 # ========== 微信尾巴：最后一条 text 的顺序是 正文 → 上下文用量 → 智谱额度 ==========
