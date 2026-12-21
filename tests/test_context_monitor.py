@@ -460,13 +460,21 @@ def test_build_context_line_never_raises(tmp_path):
 # ========== 端到端：真实 _call_claude_cli + 假 claude 脚本 ==========
 
 # 假 claude 脚本：argv[1] 事件文件（每行一个 stream-json 事件）原样写到 stdout；
-# argv[2] 退出码；argv[3] 输出完事件后先挂起多少秒（模拟还没跑完就被打断）
+# argv[2] 退出码；argv[3] 输出完事件后先挂起多少秒（模拟还没跑完就被打断）；
+# argv[4]/argv[5] 可选：前 split_at 行先写、sleep(gap) 后再写余下行（模拟两段分批到达）
 FAKE_CLAUDE_SCRIPT = (
     "import sys, time\n"
     "events_path, exit_code, hang = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])\n"
+    "split_at = int(sys.argv[4]) if len(sys.argv) > 4 else 0\n"
+    "gap = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0\n"
     "sys.stdout.reconfigure(encoding='utf-8')\n"
     "with open(events_path, 'r', encoding='utf-8') as fh:\n"
-    "    sys.stdout.write(fh.read())\n"
+    "    lines = fh.readlines()\n"
+    "if split_at:\n"
+    "    sys.stdout.write(''.join(lines[:split_at]))\n"
+    "    sys.stdout.flush()\n"
+    "    time.sleep(gap)\n"
+    "sys.stdout.write(''.join(lines[split_at:]))\n"
     "sys.stdout.flush()\n"
     "if hang > 0:\n"
     "    time.sleep(hang)\n"
@@ -501,6 +509,30 @@ def _delta_event(usage, parent_tool_use_id=None):
     }
 
 
+def _ask_assistant_event():
+    """含 AskUserQuestion 工具调用的 assistant 事件（bridge 拦截就认它）
+
+    usage 是全 0 的形状（真实数字在收尾的 message_delta 里），拦截时不能靠它取用量。
+    """
+    return _assistant_event(
+        "msg_ask",
+        [{
+            "type": "tool_use",
+            "id": "toolu_ask",
+            "name": "AskUserQuestion",
+            "input": {
+                "questions": [{
+                    "question": "选 A 还是 B？",
+                    "header": "选择",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                    "multiSelect": False,
+                }],
+            },
+        }],
+        USAGE_ZERO,
+    )
+
+
 def _three_assistant_events():
     """init + 第一次调用（text / tool_use 两个事件 + 收尾的 message_delta）+ 第二次调用（用量更大）
 
@@ -516,10 +548,11 @@ def _three_assistant_events():
     ]
 
 
-def _run_call_cli(monkeypatch, tmp_path, worker, events, *, exit_code=0, hang=0.0, **call_kwargs):
+def _run_call_cli(monkeypatch, tmp_path, worker, events, *, exit_code=0, hang=0.0, split_at=0, gap=0.0, **call_kwargs):
     """用真实的 SessionWorker._call_claude_cli 跑一次，把"claude 可执行文件"换成一个假脚本进程
 
     create_subprocess_exec 包一层：命令行最前面插上假脚本及其参数，bridge 拼的参数原样保留在后面。
+    split_at/gap 传给假脚本做分两段写流（模拟 assistant 事件先到、message_delta 后到）。
     返回 (往外抛的错误文本或 None, 响应文本或 None, bridge 实际传给 claude 的 prompt 列表)。
     """
     script_path = tmp_path / "fake_claude.py"
@@ -536,7 +569,10 @@ def _run_call_cli(monkeypatch, tmp_path, worker, events, *, exit_code=0, hang=0.
         # 不开这个开关流里就没有 message_delta，用量取不到
         assert "--include-partial-messages" in args
         prompts.append(args[-1])  # bridge 把 prompt 放在最后一个位置参数
-        process = await real_spawn(sys.executable, str(script_path), str(events_path), str(exit_code), str(hang), *args, **kwargs)
+        process = await real_spawn(
+            sys.executable, str(script_path), str(events_path), str(exit_code), str(hang),
+            str(split_at), str(gap), *args, **kwargs
+        )
         spawned.append(process)
         return process
 
@@ -703,6 +739,56 @@ def test_call_cli_no_usage_when_stream_has_no_delta(tmp_path, queue, monkeypatch
     assert response == "好"
     assert queue.sessions.get_context_usage(session_key) is None
     assert queue.get_message_context_usage(message_id) is None
+
+
+def test_call_cli_ask_interception_saves_delta_usage(tmp_path, queue, monkeypatch):
+    """AskUserQuestion 拦截后要等本轮 message_delta 到达再杀进程，用量照常落库
+
+    真实流里 assistant 事件按 block 逐个提前发出，触发拦截时收尾的 message_delta 往往还在后面
+    （真实探针实测）。两段分批写入模拟这个顺序：立即退出就会漏记上下文用量（消息结尾只剩额度卡片）。
+    """
+    session_key = _make_session(queue, str(tmp_path))
+    message_id = _add_message(queue)
+    worker = _make_worker(queue, tmp_path)
+
+    events = [
+        _init_event(),
+        _ask_assistant_event(),
+        _delta_event(USAGE_SMALL),  # 拦截信号已设置后才能到达的 delta（gap 后写入）
+    ]
+
+    error, response, _ = _run_call_cli(
+        monkeypatch, tmp_path, worker, events,
+        session_key=session_key, message_id=message_id,
+        split_at=2, gap=0.5, hang=30.0,  # 写完 ask 事件先停 0.5s 再写 delta，然后挂起等 bridge 杀
+    )
+
+    assert error is None
+    assert response is None  # 被拦截：没有响应文本
+    assert worker._pending_ask_payload is not None  # 拦截信号已交给 _process_message
+    assert worker._pending_ask_payload["questions"][0]["header"] == "选择"
+    assert queue.get_message_context_usage(message_id) == 170
+    assert queue.sessions.get_context_usage(session_key) == 170
+
+
+def test_call_cli_ask_interception_deadline_when_no_delta(tmp_path, queue, monkeypatch):
+    """拦截后 message_delta 一直不来（流卡死）：3 秒兜底退出杀进程，不挂死、不报错、不留用量"""
+    session_key = _make_session(queue, str(tmp_path))
+    message_id = _add_message(queue)
+    worker = _make_worker(queue, tmp_path)
+
+    events = [_init_event(), _ask_assistant_event()]
+
+    error, response, _ = _run_call_cli(
+        monkeypatch, tmp_path, worker, events,
+        session_key=session_key, message_id=message_id, hang=30.0,
+    )
+
+    assert error is None
+    assert response is None
+    assert worker._pending_ask_payload is not None
+    assert queue.get_message_context_usage(message_id) is None
+    assert queue.sessions.get_context_usage(session_key) is None
 
 
 def test_call_cli_injects_context_line_when_enabled(tmp_path, queue, monkeypatch):

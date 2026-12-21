@@ -150,6 +150,20 @@ class DiscordMessageHandlersMixin:
             # 添加到消息队列（状态为 PENDING，等待 Claude Bridge 接收）
             message_id = self.message_queue.add_message(msg)
 
+            # ====== AskUserQuestion 挂起期间发新消息 = 跳过提问 ======
+            # worker 在挂起期间不消费任何新消息，卡片按钮是唯一出口；把"直接发新消息"也变成合法出口：
+            # 清掉 pending_ask + ask_view_message_id，卡片灰化去按钮，新消息随后正常排队处理
+            try:
+                if self.message_queue.get_pending_ask(session_key):
+                    view_msg_id = self.message_queue.get_ask_view_message_id(session_key)
+                    if self.message_queue.clear_ask_view(session_key):
+                        await self._mark_ask_view_skipped(message.channel, view_msg_id)
+                        log.log(
+                            f"⏭️ [AskUserQuestion] 新消息 #{message_id} 跳过挂起提问: session={session_key}"
+                        )
+            except Exception as e:
+                log.log(f"⚠️ [AskUserQuestion] 新消息跳过挂起提问失败: {e}")
+
             # ====== 排队模式处理（guide 引导：自动静默打断；queue 排队：发提醒卡片） ======
             try:
                 queue_mode = self.message_queue.get_channel_queue_mode(msg.discord_channel_id)
@@ -218,6 +232,26 @@ class DiscordMessageHandlersMixin:
             import traceback
             traceback.print_exc()
             await message.channel.send(f"❌ 处理消息时出错: {str(e)}")
+
+    async def _mark_ask_view_skipped(self, channel, view_msg_id) -> None:
+        """把挂起的 AskUserQuestion 卡片标记为已跳过（去按钮 + 灰化 + footer 标注），失败只记日志不抛出"""
+        if not view_msg_id:
+            return
+        try:
+            card = await channel.fetch_message(int(view_msg_id))
+        except Exception as e:
+            log.log(f"⚠️ [AskUserQuestion] 取回提问卡片 {view_msg_id} 失败，跳过标记: {e}")
+            return
+        try:
+            embed = card.embeds[0] if card.embeds else None
+            if embed is not None:
+                footer_text = (embed.footer.text or "") if embed.footer else ""
+                embed.set_footer(text=f"{footer_text}\n⏭️ 已跳过：用户直接发送了新消息")
+                embed.colour = discord.Color.greyple()
+            await card.edit(embed=embed, view=None)
+            log.log(f"✅ [AskUserQuestion] 提问卡片已标记为跳过: message {view_msg_id}")
+        except Exception as e:
+            log.log(f"⚠️ [AskUserQuestion] 标记提问卡片跳过失败: {e}")
 
     async def _download_message_attachments(self, message: discord.Message) -> list[dict]:
         """下载消息的所有附件到本地下载目录，返回下载结果列表（下载失败的附件自动跳过）"""

@@ -604,6 +604,8 @@ class SessionWorker:
                 sequence_index = 0
                 aborted = False
                 pending_ask_signal = None  # AskUserQuestion 拦截信号
+                ask_delta_seen = False  # 拦截后是否已等到本轮 message_delta（带 usage）
+                ask_delta_deadline = None  # 拦截后等待 message_delta 的截止时刻
                 last_usage = None  # 最后一次主线程 API 调用收尾时的 usage（后到的覆盖先到的，绝不累加）
 
                 try:
@@ -613,7 +615,7 @@ class SessionWorker:
 
                     def process_json_object(data: dict):
                         """处理流式输出的单个 JSON 对象（内层函数，直接捕获外层变量）"""
-                        nonlocal ai_started_notified, response_lines, last_update_time, sequence_index, pending_ask_signal, last_usage
+                        nonlocal ai_started_notified, response_lines, last_update_time, sequence_index, pending_ask_signal, ask_delta_seen, last_usage
 
                         if data.get('type') == 'stream_event':
                             # 上下文用量：assistant 事件自带的 usage 全是 0，result 事件的是整轮累加值，
@@ -626,6 +628,10 @@ class SessionWorker:
                                 tokens = usage_to_context_tokens(usage)
                                 if tokens > 0:
                                     last_usage = usage
+                                    # AskUserQuestion 拦截发生在 assistant 事件（先于本轮 message_delta 到达），
+                                    # 拦截后要等的就是这条 delta，见到即可退出读循环
+                                    if pending_ask_signal is not None:
+                                        ask_delta_seen = True
                                     # 实时落库：供 AI 工作中途的查询卡片读取当前值（finally 里那次仍保留作最终值，后到的覆盖先到的）
                                     try:
                                         self.message_queue.save_context_usage(session_key, message_id, tokens)
@@ -830,9 +836,17 @@ class SessionWorker:
                             aborted = True
                             break
 
-                        # 检查 AskUserQuestion 拦截信号（拦截后立即跳出读取循环，触发 kill）
+                        # 检查 AskUserQuestion 拦截信号。assistant 事件按 block 逐个提前发出，
+                        # 触发拦截时本轮收尾的 message_delta（唯一带真实 usage）往往还没读进来，
+                        # 立即退出会漏记上下文用量（结尾只发额度卡片）。等 delta 到达（正常几毫秒）再退出，
+                        # 3 秒兜底防流卡死
                         if pending_ask_signal is not None:
-                            break
+                            if ask_delta_seen:
+                                break
+                            if ask_delta_deadline is None:
+                                ask_delta_deadline = time.monotonic() + 3.0
+                            elif time.monotonic() > ask_delta_deadline:
+                                break
 
                         try:
                             chunk = await asyncio.wait_for(
