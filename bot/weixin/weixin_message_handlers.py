@@ -174,7 +174,8 @@ class WeixinMessageHandlersMixin:
             # ====== 排队模式处理（guide 引导：自动静默打断；queue 排队：发提醒） ======
             try:
                 queue_mode = self.message_queue.get_channel_queue_mode(user_id_int)
-                state = self.message_queue.get_session_queue_state(queue_msg)
+                # busy 判定排除自己，避免调度抢先置 PROCESSING 时被误判为"会话忙"（与 Discord 端一致）
+                state = self.message_queue.get_session_queue_state(queue_msg, exclude_message_id=message_id)
 
                 if queue_mode == self.message_queue.QUEUE_MODE_QUEUE:
                     # 排队模式：会话忙碌时，每条排队消息都发送提醒
@@ -195,6 +196,8 @@ class WeixinMessageHandlersMixin:
                         for processing_msg in processing_messages:
                             if self.message_queue._calculate_session_key(processing_msg) != session_key:
                                 continue
+                            if processing_msg.id == message_id:
+                                continue  # 不打断自己
                             if self.message_queue.request_abort(processing_msg.id, auto=True):
                                 await self.stop_typing_indicator(processing_msg.id)
                                 log.log(f"[引导模式] 新消息 #{message_id} 自动静默打断消息 #{processing_msg.id}")

@@ -1665,3 +1665,70 @@ def test_weixin_context_dispatch_and_help(tmp_path, queue):
 
     asyncio.run(harness._handle_command(USERNAME, "/noop", "bot-1"))
     assert "`/quota` - 查询剩余额度\n\n`/context` - 查询上下文用量\n\n`/queuemode`" in sent[-1]
+
+
+# ========== get_session_queue_state 排除自己（Ask 挂起后直接回复防自我打断） ==========
+
+def _dm_message(queue, content="你好") -> int:
+    """塞一条私聊 default 消息并返回 id"""
+    message = Message(
+        id=None,
+        direction=MessageDirection.TO_CLAUDE.value,
+        content=content,
+        status=MessageStatus.PENDING.value,
+        discord_channel_id=0,
+        discord_message_id=0,
+        discord_user_id=USER_ID,
+        username=USERNAME,
+        is_dm=True,
+    )
+    return queue.add_message(message)
+
+
+def test_queue_state_excludes_self_from_busy(queue):
+    """唯一 PROCESSING 是自己时：不排除 busy=True（旧竞态根源），排除后 busy=False"""
+    self_id = _dm_message(queue)
+    queue.update_status(self_id, MessageStatus.PROCESSING)
+    msg = queue.get_message_by_id(self_id)
+
+    state_raw = queue.get_session_queue_state(msg)
+    assert state_raw["busy"] is True
+
+    state = queue.get_session_queue_state(msg, exclude_message_id=self_id)
+    assert state["busy"] is False
+
+
+def test_queue_state_other_processing_still_busy_when_excluding_self(queue):
+    """别人在处理、自己刚入队：排除自己后 busy 仍为 True，waiting 含自己（排队位次不变）"""
+    other_id = _dm_message(queue, content="旧消息")
+    queue.update_status(other_id, MessageStatus.PROCESSING)
+    self_id = _dm_message(queue, content="新消息")
+    msg = queue.get_message_by_id(self_id)
+
+    state = queue.get_session_queue_state(msg, exclude_message_id=self_id)
+    assert state["busy"] is True
+    assert state["waiting"] == 1
+
+
+def test_queue_state_excluding_self_keeps_waiting_count(queue):
+    """自己在跑、后面还有一条排队：排除自己后 busy 由排队的 PENDING 之外的人决定，waiting 不丢"""
+    processing_id = _dm_message(queue, content="挂着 ask 的旧消息")
+    queue.update_status(processing_id, MessageStatus.PROCESSING, response="部分响应")
+    self_id = _dm_message(queue, content="直接回复的新消息")
+    queue.update_status(self_id, MessageStatus.PROCESSING)
+    later_id = _dm_message(queue, content="再后来的一条")
+    msg = queue.get_message_by_id(self_id)
+
+    state = queue.get_session_queue_state(msg, exclude_message_id=self_id)
+    assert state["busy"] is False  # 旧消息有响应（AI 阶段已结束不算忙），自己是被排除的那个
+    assert state["waiting"] == 1  # later 那条 PENDING 仍计数
+
+
+def test_queue_state_self_processing_with_response_not_busy(queue):
+    """PROCESSING 且已有部分响应 = AI 阶段结束正在发尾巴，本来就只算发尾巴不算忙（排除与否都 False）"""
+    self_id = _dm_message(queue)
+    queue.update_status(self_id, MessageStatus.PROCESSING, response="部分")
+    msg = queue.get_message_by_id(self_id)
+
+    assert queue.get_session_queue_state(msg)["busy"] is False
+    assert queue.get_session_queue_state(msg, exclude_message_id=self_id)["busy"] is False

@@ -1006,16 +1006,18 @@ class MessageQueue:
         finally:
             conn.close()
 
-    def get_session_queue_state(self, message: Message) -> dict:
+    def get_session_queue_state(self, message: Message, exclude_message_id: int = None) -> dict:
         """查询消息所属会话的队列状态（忙碌 + 排队数）
 
         仅统计 tag='default' 的消息；task/reminder 走独立临时会话，不参与判断。
 
         Args:
             message: 刚入队的消息（用于计算目标 session_key）
+            exclude_message_id: 从忙碌判定中排除的消息 id（传本次刚入队的消息，
+                避免调度抢先把它置为 PROCESSING 时被误判为"会话忙"而自我打断/误发排队卡片）
 
         Returns:
-            {"busy": 同会话是否有 PROCESSING/AI_STARTED 消息,
+            {"busy": 同会话是否有 PROCESSING/AI_STARTED 消息（不含被排除的那条）,
              "waiting": 同会话 PENDING/QUEUED 状态消息数（含刚入队的这条）}
         """
         import sqlite3
@@ -1066,9 +1068,11 @@ class MessageQueue:
             )
             if self._calculate_session_key(row_message) != target_key:
                 continue
-            if row[5] in (MessageStatus.PROCESSING.value, MessageStatus.AI_STARTED.value):
+            is_busy_row = row[5] in (MessageStatus.PROCESSING.value, MessageStatus.AI_STARTED.value)
+            is_self = exclude_message_id is not None and row[0] == exclude_message_id
+            if is_busy_row and not is_self:
                 busy = True
-            else:
+            if not is_busy_row:
                 waiting += 1
 
         return {"busy": busy, "waiting": waiting}
